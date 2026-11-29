@@ -311,6 +311,7 @@ const OFFICIAL_BOLETIN_PDFS = {
 let currentUser = null;
 let currentProfile = null;
 let currentBoletinSnapshot = null;
+let currentBoletinRecordId = '';
 let savedBoletinRecords = [];
 function isAdminUser(){return !!currentProfile && currentProfile.role === 'admin';}
 function requireAdminAction(){if(isAdminUser())return true;alert('⛔ Esta opción está disponible solo para el administrador.');return false;}
@@ -857,7 +858,12 @@ async function saveAttendance() {
         marks: JSON.stringify(marks)
       };
     let saved;
-    if(attendanceLoadedId){saved=await apiPut(`/databases/${DB_ID}/collections/${COL.attendance_records}/documents/${attendanceLoadedId}`,{data:recordData});}
+    const existing=attendanceLoadedId
+      ?{$id:attendanceLoadedId}
+      :(await getAllAttendanceRecords())
+        .filter(record=>record.grade_id===gradeId&&record.subject_id===materiaId&&Number(record.mes)===mes&&Number(record.year)===year)
+        .sort((a,b)=>String(b.$updatedAt||b.$createdAt||'').localeCompare(String(a.$updatedAt||a.$createdAt||'')))[0];
+    if(existing){saved=await apiPut(`/databases/${DB_ID}/collections/${COL.attendance_records}/documents/${existing.$id}`,{data:recordData});}
     else {saved=await apiPost(`/databases/${DB_ID}/collections/${COL.attendance_records}/documents`,{documentId:'unique()',data:recordData});}
     attendanceLoadedId=saved.$id;asistMarks=marks;
     await loadSavedAttendanceList(attendanceLoadedId);
@@ -991,11 +997,12 @@ const COMPETENCY_RECORD_STATUS=/^PC[1-4]$/;
 const COMPETENCY_DESCRIPTION_PREFIX='plani_prepara_competencies_v1';
 const COMPETENCY_SELECTION_PREFIX='plani_prepara_competency_selections_v1';
 function formatGradeValue(value){return value===null||value===undefined||!Number.isFinite(Number(value))?'':String(Number(Number(value).toFixed(1)));}
+function parseOptionalGradeValue(value){if(value===null||value===undefined||String(value).trim()==='')return null;const number=Number(value);return Number.isFinite(number)?number:null;}
 function calculateCompetencyAverage(record){
   const periodScores=[];
   for(let period=1;period<=4;period++){
-    const recovery=record['rp'+period],grade=record['p'+period];
-    const value=recovery!==null&&recovery!==undefined&&recovery!==''?Number(recovery):grade!==null&&grade!==undefined&&grade!==''?Number(grade):null;
+    const recovery=parseOptionalGradeValue(record['rp'+period]),grade=parseOptionalGradeValue(record['p'+period]);
+    const value=recovery===null?grade:recovery;
     if(value===null||!Number.isFinite(value))return null;
     periodScores.push(value);
   }
@@ -1034,7 +1041,7 @@ function getGradeSummary(records){
     return {competencyRecords:byCompetency,competencyAverages,finalScore,status,ec:byCompetency[0]?.ec??legacy?.ec??null,ee:byCompetency[0]?.ee??legacy?.ee??null,specialScore:byCompetency[0]?.special_score??legacy?.special_score??null,legacy,hasCompetencyRecords:true};
   }
   const legacy=records.find(record=>record)||null;
-  const finalScore=legacy&&legacy.final_score!==null&&legacy.final_score!==undefined?Number(legacy.final_score):null;
+  const finalScore=legacy?parseOptionalGradeValue(legacy.final_score):null;
   return {competencyRecords:[null,null,null,null],competencyAverages:[null,null,null,null],finalScore,status:legacy?.status||'-',ec:legacy?.ec??null,ee:legacy?.ee??null,specialScore:legacy?.special_score??null,legacy,hasCompetencyRecords:false};
 }
 function competencyDescriptionStorageKey(){
@@ -1414,10 +1421,28 @@ async function getBoletinAttendanceSummary(gradeId,studentId,schoolYear){
 function getSubjectPeriodScores(summary){
   return summary.competencyRecords.map(record=>Array.from({length:4},(_,index)=>{
     if(!record)return null;
-    const recovery=record[`rp${index+1}`],score=record[`p${index+1}`];
-    const value=recovery!==null&&recovery!==undefined&&recovery!==''?Number(recovery):score!==null&&score!==undefined&&score!==''?Number(score):null;
-    return value!==null&&Number.isFinite(value)?value:null;
+    return parseOptionalGradeValue(record[`p${index+1}`]);
   }));
+}
+
+function getBoletinRecordKey(record){
+  return [record.student_id,record.grade_id,record.school_year].map(value=>String(value||'').trim()).join('|');
+}
+
+function boletinPermissions(){
+  return [
+    Appwrite.Permission.read(Appwrite.Role.users()),
+    Appwrite.Permission.update(Appwrite.Role.users())
+  ];
+}
+
+async function getBoletinDocumentId(snapshot){
+  if(!globalThis.crypto?.subtle||typeof TextEncoder==='undefined'){
+    throw new Error('Este navegador no permite crear un identificador compartido para el boletín. Abre la aplicación desde HTTPS o localhost.');
+  }
+  const identity=[snapshot.studentId,snapshot.gradeId,snapshot.schoolYear].join('|');
+  const digest=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(identity));
+  return Array.from(new Uint8Array(digest).slice(0,16),byte=>byte.toString(16).padStart(2,'0')).join('');
 }
 
 async function getBoletinTeacherName(grade){
@@ -1437,8 +1462,9 @@ async function generateBoletin() {
     const grade = await apiGet(`/databases/${DB_ID}/collections/${COL.grades}/documents/${gradeId}`);
     const subjects = await ensureSubjectsForGrade(gradeId);
     const records=(await getAllStudentGradeRecords()).filter(record=>record.student_id===studentId);
-    const schoolYear=document.getElementById('boletinSchoolYear').value.trim()||getCurrentAcademicYear();
-    parseSchoolYear(schoolYear);
+    const requestedSchoolYear=document.getElementById('boletinSchoolYear').value.trim()||getCurrentAcademicYear();
+    const schoolYearParts=parseSchoolYear(requestedSchoolYear);
+    const schoolYear=`${schoolYearParts.start}-${schoolYearParts.end}`;
     document.getElementById('boletinSchoolYear').value=schoolYear;
     const sigerdId=document.getElementById('boletinSigerdId').value.trim();
     if((student.sigerd_id||'')!==sigerdId){
@@ -1491,6 +1517,7 @@ async function generateBoletin() {
       average:avg,
       status
     };
+    currentBoletinRecordId='';
     const pdfBytes=await createOfficialBoletinPdf(currentBoletinSnapshot);
     showOfficialBoletinPdf(pdfBytes,pdfWindow);
     const missing=[];
@@ -1752,27 +1779,46 @@ async function saveBoletinRecord(){
       if(typeof File==='undefined')throw new Error('Este navegador no permite subir el boletín a Appwrite Storage.');
       const file=new File([serializedSnapshot.storageContent],`boletin-${Date.now()}.json`,{type:'application/json'});
       const filePermissions=[
-        Appwrite.Permission.read(Appwrite.Role.user(currentUser.$id)),
+        Appwrite.Permission.read(Appwrite.Role.users()),
         Appwrite.Permission.delete(Appwrite.Role.user(currentUser.$id))
       ];
       const uploaded=await appwriteStorage.createFile(BOLETIN_STORAGE_BUCKET_ID,Appwrite.ID.unique(),file,filePermissions);
       uploadedFileId=uploaded.$id;
       snapshot=`storage:${uploadedFileId}`;
     }
-    const userPermission=Appwrite.Permission.read(Appwrite.Role.user(currentUser.$id));
-    const saved=await apiPost(`/databases/${DB_ID}/collections/${COL.bulletin_records}/documents`,{
-      documentId:'unique()',
-      permissions:[userPermission],
-      data:{
-        owner_id:currentUser.$id,
-        student_id:currentBoletinSnapshot.studentId,
-        grade_id:currentBoletinSnapshot.gradeId,
-        student_name:`${currentBoletinSnapshot.student.lastName}, ${currentBoletinSnapshot.student.firstName}`.trim(),
-        grade_name:currentBoletinSnapshot.gradeName,
-        school_year:currentBoletinSnapshot.schoolYear,
-        snapshot
+    const recordData={
+      owner_id:currentUser.$id,
+      student_id:currentBoletinSnapshot.studentId,
+      grade_id:currentBoletinSnapshot.gradeId,
+      student_name:`${currentBoletinSnapshot.student.lastName}, ${currentBoletinSnapshot.student.firstName}`.trim(),
+      grade_name:currentBoletinSnapshot.gradeName,
+      school_year:currentBoletinSnapshot.schoolYear,
+      snapshot
+    };
+    const permissions=boletinPermissions();
+    const records=await getAllBoletinRecords();
+    const identity=getBoletinRecordKey(recordData);
+    const existing=(currentBoletinRecordId&&records.find(record=>record.$id===currentBoletinRecordId))
+      ||records.filter(record=>getBoletinRecordKey(record)===identity)
+        .sort((a,b)=>String(b.$updatedAt||b.$createdAt||'').localeCompare(String(a.$updatedAt||a.$createdAt||'')))[0];
+    let saved;
+    if(existing){
+      saved=await apiPut(`/databases/${DB_ID}/collections/${COL.bulletin_records}/documents/${existing.$id}`,{data:recordData,permissions});
+    }else{
+      const documentId=await getBoletinDocumentId(currentBoletinSnapshot);
+      try{
+        saved=await apiPost(`/databases/${DB_ID}/collections/${COL.bulletin_records}/documents`,{
+          documentId,
+          permissions,
+          data:recordData
+        });
+      }catch(createError){
+        const concurrentRecord=(await getAllBoletinRecords()).find(record=>getBoletinRecordKey(record)===identity);
+        if(!concurrentRecord)throw createError;
+        saved=await apiPut(`/databases/${DB_ID}/collections/${COL.bulletin_records}/documents/${concurrentRecord.$id}`,{data:recordData,permissions});
       }
-    });
+    }
+    currentBoletinRecordId=saved.$id;
     uploadedFileId='';
     document.getElementById('boletinSaveStatus').textContent='Boletín guardado en la nube. Puedes buscarlo y reabrirlo más adelante.';
     await loadSavedBoletines(saved.$id);
@@ -1804,8 +1850,13 @@ async function loadSavedBoletines(selectId=''){
   select.innerHTML='<option value="">Cargando boletines guardados...</option>';
   try{
     const records=await getAllBoletinRecords();
-    savedBoletinRecords=records.filter(record=>record.owner_id===currentUser?.$id)
-      .sort((a,b)=>String(b.$createdAt||'').localeCompare(String(a.$createdAt||'')));
+    const recordsByIdentity=new Map();
+    records.sort((a,b)=>String(b.$updatedAt||b.$createdAt||'').localeCompare(String(a.$updatedAt||a.$createdAt||'')))
+      .forEach(record=>{
+        const key=getBoletinRecordKey(record);
+        if(!recordsByIdentity.has(key))recordsByIdentity.set(key,record);
+      });
+    savedBoletinRecords=[...recordsByIdentity.values()];
     select.innerHTML='<option value="">-- Selecciona un boletín guardado --</option>';
     savedBoletinRecords.forEach(record=>{
       const savedAt=record.$createdAt?new Date(record.$createdAt).toLocaleString():'';
@@ -1838,6 +1889,7 @@ async function openSavedBoletin(){
     document.getElementById('boletinSigerdId').value=snapshot.student?.sigerdId||'';
     document.getElementById('boletinObservations').value=snapshot.observations||'';
     currentBoletinSnapshot=snapshot;
+    currentBoletinRecordId=record.$id;
     const pdfBytes=await createOfficialBoletinPdf(snapshot);
     showOfficialBoletinPdf(pdfBytes,pdfWindow);
     document.getElementById('boletinSaveStatus').textContent='Versión guardada abierta con la plantilla oficial. Usa los controles del visor PDF para imprimirla o descargarla.';
